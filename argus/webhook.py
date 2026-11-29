@@ -1,6 +1,6 @@
 """Alertmanager webhook receiver. Alerts in, RCA reports (and GitOps PRs) out.
 
-POST /alertmanager   Alertmanager webhook payload
+POST /alertmanager   Alertmanager webhook payload; needs "Authorization: Bearer $ARGUS_WEBHOOK_TOKEN" when that is set
 GET  /reports        recent investigations (JSON)
 GET  /metrics        Prometheus metrics about Argus itself
 GET  /healthz
@@ -9,12 +9,14 @@ GET  /healthz
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import os
 import threading
 import time
 import urllib.request
 from collections import Counter, OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from argus.agent import investigate, to_markdown
@@ -24,8 +26,11 @@ from argus.net import open_http
 from argus.remediation import clone_gitops, propose_change
 
 DEDUPE_SECONDS = int(os.getenv("ARGUS_DEDUPE_SECONDS", "1800"))
+MAX_BODY = 1_000_000  # bytes; an Alertmanager batch is a few KB per alert
+MAX_SEEN = 10_000  # alert keys remembered for dedupe, oldest dropped first
 reports: OrderedDict[str, dict] = OrderedDict()
-seen: dict[str, float] = {}
+seen: dict[str, float] = {}  # alert key -> when it was accepted, oldest first
+workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="investigate")  # not one thread per alert
 metrics = Counter()
 duration_sum = 0.0
 lock = threading.Lock()
@@ -81,18 +86,34 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path != "/alertmanager":
             return self._send(404, '{"error": "not found"}')
+        size = self.headers.get("Content-Length", "0")
+        if not size.isdecimal():
+            return self._send(400, '{"error": "bad Content-Length"}')
+        if int(size) > MAX_BODY:
+            return self._send(413, '{"error": "payload too large"}')
+        body = self.rfile.read(int(size))  # read even when refusing, so the caller gets the 401 and not a reset
+        token = os.getenv("ARGUS_WEBHOOK_TOKEN", "")
+        given = self.headers.get("Authorization", "").encode()
+        if token and not hmac.compare_digest(given, b"Bearer " + token.encode()):
+            return self._send(401, '{"error": "missing or wrong bearer token"}')
         try:
-            payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
-        except ValueError:
+            payload = json.loads(body)
+            alerts = [a for a in payload.get("alerts", []) if isinstance(a, dict)]
+        except (ValueError, AttributeError, TypeError):
             return self._send(400, '{"error": "invalid JSON"}')
         now, accepted = time.time(), 0
-        for alert in payload.get("alerts", []):
+        with lock:
+            for key in [k for k, at in seen.items() if now - at >= DEDUPE_SECONDS]:
+                del seen[key]  # expired, so the dict stays in time order and small
+        for alert in alerts:
             key = alert.get("fingerprint") or json.dumps(alert.get("labels", {}), sort_keys=True)
             with lock:
-                if alert.get("status") != "firing" or now - seen.get(key, 0) < DEDUPE_SECONDS:
+                if alert.get("status") != "firing" or key in seen:
                     continue  # Alertmanager re-sends; investigate each incident once per window
                 seen[key] = now
-            threading.Thread(target=handle_alert, args=(alert,), daemon=True).start()
+                while len(seen) > MAX_SEEN:
+                    del seen[next(iter(seen))]
+            workers.submit(handle_alert, alert)
             accepted += 1
         self._send(202, json.dumps({"accepted": accepted}))
 
@@ -105,9 +126,11 @@ def main():
     if repo and token and gitops and not os.path.isdir(gitops):  # in-cluster: clone the GitOps repo once
         clone_gitops(repo, gitops)
     port = int(os.getenv("ARGUS_PORT", "8080"))
-    # All interfaces by default: this runs in a pod and Alertmanager reaches it through the Service.
-    # Set ARGUS_HOST=127.0.0.1 to keep it local.
-    host = os.getenv("ARGUS_HOST", "0.0.0.0")  # nosec B104
+    # Local by default. The image sets ARGUS_HOST=0.0.0.0, which needs a token: with GITHUB_TOKEN set,
+    # a forged alert would otherwise open pull requests.
+    host = os.getenv("ARGUS_HOST", "127.0.0.1")
+    if host not in ("127.0.0.1", "::1", "localhost") and not os.getenv("ARGUS_WEBHOOK_TOKEN"):
+        raise SystemExit(f"refusing to listen on {host} without ARGUS_WEBHOOK_TOKEN; set it, or ARGUS_HOST=127.0.0.1")
     print(f"argus webhook listening on {host}:{port}")
     ThreadingHTTPServer((host, port), Handler).serve_forever()
 

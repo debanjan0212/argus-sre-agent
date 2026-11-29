@@ -11,6 +11,7 @@ COPY pyproject.toml README.md ./
 COPY argus ./argus
 RUN pip install --no-cache-dir .
 USER 10001
-ENV PYTHONUNBUFFERED=1 HOME=/tmp
+# ARGUS_HOST=0.0.0.0 so the Service can reach the webhook; it then requires ARGUS_WEBHOOK_TOKEN
+ENV PYTHONUNBUFFERED=1 HOME=/tmp ARGUS_HOST=0.0.0.0
 EXPOSE 8080
 CMD ["argus", "serve"]

@@ -10,6 +10,15 @@ helm repo add grafana https://grafana.github.io/helm-charts >/dev/null
 helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts >/dev/null
 helm repo update >/dev/null
 
+# One shared secret: Alertmanager sends it as a bearer token and Argus checks it. Kept across re-runs.
+token=$(kubectl -n argus get secret argus-webhook -o jsonpath='{.data.ARGUS_WEBHOOK_TOKEN}' 2>/dev/null | base64 -d || true)
+token=${token:-$(openssl rand -hex 32)}
+for ns in monitoring argus; do
+  kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  kubectl -n "$ns" create secret generic argus-webhook --from-literal=ARGUS_WEBHOOK_TOKEN="$token" \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+done
+
 helm upgrade --install kps prometheus-community/kube-prometheus-stack -n monitoring --create-namespace \
   -f deploy/helm/kube-prometheus-stack.yaml --wait --timeout 10m
 helm upgrade --install loki grafana/loki -n monitoring -f deploy/helm/loki.yaml --wait --timeout 10m

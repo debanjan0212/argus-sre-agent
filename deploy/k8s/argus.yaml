@@ -57,7 +57,10 @@ spec:
           # Optional: model + GitOps PRs. kubectl -n argus create secret generic argus \
           #   --from-literal=ARGUS_LLM=openai --from-literal=ARGUS_MODEL=... --from-literal=ARGUS_LLM_API_KEY=... \
           #   --from-literal=ARGUS_GITHUB_REPO=you/gitops --from-literal=GITHUB_TOKEN=... --from-literal=ARGUS_GITOPS_DIR=/tmp/gitops
+          # Required: the webhook's shared secret, also mounted into Alertmanager (scripts/up.sh creates it).
+          #   kubectl -n argus create secret generic argus-webhook --from-literal=ARGUS_WEBHOOK_TOKEN=$(openssl rand -hex 32)
           envFrom:
+            - secretRef: {name: argus-webhook}
             - secretRef: {name: argus, optional: true}
           readinessProbe:
             httpGet: {path: /healthz, port: http}
