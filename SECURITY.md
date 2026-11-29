@@ -18,6 +18,19 @@ code ([`argus/guardrails.py`](argus/guardrails.py)), not in the model's prompt:
 - a proposed change must pass fixed limits (replicas, memory, protected namespaces, confidence) or it becomes an escalation
 - every tool call is written to an audit log
 
+## The webhook
+
+`POST /alertmanager` starts an investigation, and with `GITHUB_TOKEN` set it can open a pull request, so
+([`argus/webhook.py`](argus/webhook.py)):
+
+- it listens on `127.0.0.1` by default, and refuses any other `ARGUS_HOST` (the image sets `0.0.0.0`) unless
+  `ARGUS_WEBHOOK_TOKEN` is set
+- with the token set, a request without `Authorization: Bearer <token>` gets a 401, compared in constant time.
+  Alertmanager sends it through `http_config.authorization`
+- bodies over 1 MB are refused, at most four investigations run at once, and the dedupe memory forgets alerts
+  after `ARGUS_DEDUPE_SECONDS` and never holds more than 10,000
+- `/reports`, `/metrics` and `/healthz` are read-only and stay open, for `make reports` and Prometheus
+
 The eval suite replays recorded incidents on every change, including one with
 a prompt injection hidden in the logs.
 
@@ -35,7 +48,7 @@ push to `main`, every pull request and once a week:
 | Container image | Trivy | a critical issue with a fix; everything else is recorded in the Security tab |
 | Static analysis | CodeQL, `security-extended` | results appear in the Security tab |
 
-Suppressions are rare and each one says why: two `# nosec` comments in the
+Suppressions are rare and each one says why: one `# nosec` comment in the
 code and one entry in `.gitleaks.toml`.
 
 ## What this does not claim

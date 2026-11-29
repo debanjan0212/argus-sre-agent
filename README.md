@@ -109,13 +109,24 @@ docker build -t <your-registry>/argus:0.1.0 . && docker push <your-registry>/arg
 kubectl apply -f deploy/k8s/argus.yaml
 ```
 
-Finally, add a webhook receiver to Alertmanager so alerts reach Argus:
+Argus will not start without a webhook token: the image listens on all interfaces, and with `GITHUB_TOKEN` set a forged alert could open pull requests. Create it before the pod starts, and give the same value to Alertmanager:
+
+```bash
+token=$(openssl rand -hex 32)
+kubectl -n argus create secret generic argus-webhook --from-literal=ARGUS_WEBHOOK_TOKEN="$token"
+kubectl -n monitoring create secret generic argus-webhook --from-literal=ARGUS_WEBHOOK_TOKEN="$token"  # Alertmanager's namespace
+```
+
+Finally, add a webhook receiver to Alertmanager so alerts reach Argus, with the token as its bearer credentials. With kube-prometheus-stack, `alertmanager.alertmanagerSpec.secrets: [argus-webhook]` mounts the secret at the path below (see `deploy/helm/kube-prometheus-stack.yaml`):
 
 ```yaml
 receivers:
   - name: argus
     webhook_configs:
       - url: http://argus.argus:8080/alertmanager
+        http_config:
+          authorization:
+            credentials_file: /etc/alertmanager/secrets/argus-webhook/ARGUS_WEBHOOK_TOKEN
 ```
 
 Model keys and GitHub settings go in a Kubernetes secret named `argus`. The deployment reads it automatically:
@@ -153,7 +164,9 @@ Create an incoming webhook in Slack or Google Chat and set `ARGUS_NOTIFY_WEBHOOK
 | `ARGUS_GITOPS_DIR`, `ARGUS_GITHUB_REPO`, `GITHUB_TOKEN` | | GitOps commits and pull requests (see step 5) |
 | `ARGUS_NOTIFY_WEBHOOK` | | Slack or Google Chat incoming webhook |
 | `ARGUS_AUDIT_LOG` | | file path for the JSONL audit log of every tool call |
-| `ARGUS_PORT`, `ARGUS_HOST` | `8080`, `0.0.0.0` | HTTP port and address for the webhook, `/reports` and `/metrics`. Set `ARGUS_HOST=127.0.0.1` to keep it local. |
+| `ARGUS_PORT`, `ARGUS_HOST` | `8080`, `127.0.0.1` | HTTP port and address for the webhook, `/reports` and `/metrics`. The image sets `ARGUS_HOST=0.0.0.0`. |
+| `ARGUS_WEBHOOK_TOKEN` | | Bearer token `POST /alertmanager` requires. Required whenever `ARGUS_HOST` is not `127.0.0.1` |
+| `ARGUS_DEDUPE_SECONDS` | `1800` | how long a firing alert is remembered, so a re-sent one is not investigated twice |
 | `ARGUS_MCP_PORT`, `ARGUS_MCP_HOST` | `8765`, `127.0.0.1` | where `argus-mcp --http` listens. It is local-only unless you set `ARGUS_MCP_HOST=0.0.0.0`. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS` | | send a trace of each investigation (see below). Off when unset |
 
@@ -172,7 +185,7 @@ argus investigate --scenario evals/scenarios/02-oom-kill.yaml
 ```
 
 [Themis](https://github.com/debanjan0212/themis-agent-sre) reads these traces, and sends Argus its incidents
-through `/alertmanager`.
+through `/alertmanager` (give Themis the same `ARGUS_WEBHOOK_TOKEN` as its webhook token).
 
 ### Use its MCP server from Claude, Cursor or any MCP client
 
